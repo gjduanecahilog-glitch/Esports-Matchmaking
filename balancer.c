@@ -3,6 +3,9 @@
 #include <time.h>
 #include "catalog_internal.h"
 
+/* Ceiling for the exact solver: memory and time grow exponentially past this */
+#define BALANCE_MAX_M 30
+
 /* ============================================================
  * Internal Helpers
  * ============================================================ */
@@ -30,7 +33,7 @@ static int cmp_ll_asc(const void *a, const void *b) {
 }
 
 /* ============================================================
- * 1. Greedy Team Balancer — O(m log m)
+ * 1. Greedy Team Balancer â€” O(m log m)
  *    Always assigns the next highest-MMR player to the weaker team.
  * ============================================================ */
 
@@ -57,12 +60,17 @@ BalanceResult balance_greedy(LobbyCatalog *cat) {
 
     long long team_a = 0;
     long long team_b = 0;
+    int size_a = 0;
+    int size_b = 0;
 
     for (int i = 0; i < m; i++) {
-        if (team_a <= team_b) {
+        /* weaker team picks, unless its roster is already full */
+        if (size_b >= m - m / 2 || (size_a < m / 2 && team_a <= team_b)) {
             team_a += mmrs[i];
+            size_a++;
         } else {
             team_b += mmrs[i];
+            size_b++;
         }
     }
 
@@ -81,18 +89,16 @@ BalanceResult balance_greedy(LobbyCatalog *cat) {
  *    Time: O(m * 2^(m/2)) | Guarantees minimum possible MMR gap
  * ============================================================ */
 
-/* Recursively generates all subset sums for mmrs[idx .. end-1] */
-static void generate_sums(const int *mmrs, int idx, int end,
-                          long long current_sum, long long *out, int *out_count) {
+/* Recursively lists every subset of mmrs[idx .. end-1], grouped by team size:
+ * row c of out[] holds the sums of the subsets that have exactly c players. */
+static void generate_sums(const int *mmrs, int idx, int end, int picked,
+                          long long sum, long long *out, int width, int *count) {
     if (idx == end) {
-        out[*out_count] = current_sum;
-        (*out_count)++;
+        out[(size_t)picked * width + count[picked]++] = sum;
         return;
     }
-    /* Branch 1: put player on Team B (do not add to Team A sum) */
-    generate_sums(mmrs, idx + 1, end, current_sum, out, out_count);
-    /* Branch 2: put player on Team A (add to Team A sum) */
-    generate_sums(mmrs, idx + 1, end, current_sum + mmrs[idx], out, out_count);
+    generate_sums(mmrs, idx + 1, end, picked, sum, out, width, count);
+    generate_sums(mmrs, idx + 1, end, picked + 1, sum + mmrs[idx], out, width, count);
 }
 
 /* Binary search for the index of the first value >= target */
@@ -111,98 +117,69 @@ static int lower_bound_ll(const long long *arr, int n, long long target) {
 }
 
 BalanceResult balance_divide_conquer(LobbyCatalog *cat) {
-    BalanceResult res = {0, 0, 0, 0.0};
-    if (cat == NULL || cat->size <= 0) {
+    BalanceResult res = {0, 0, -1, 0.0};   /* mmr_gap = -1 means "not solved" */
+    if (cat == NULL || cat->size <= 0 || cat->size > BALANCE_MAX_M) {
         return res;
     }
 
     int m = cat->size;
+    int mid = m / 2;                /* DIVIDE: two halves          */
+    int team = m / 2;               /* Team A gets exactly m/2     */
+    int width = 1 << (m - mid);     /* room for one row of sums    */
+    int mmrs[BALANCE_MAX_M];
+    int left_count[BALANCE_MAX_M + 1] = {0};
+    int right_count[BALANCE_MAX_M + 1] = {0};
+    long long total = 0;
 
-    /* Safety cap: m > 36 would need huge RAM (> 4 million subset sums per half) */
-    if (m > 36) {
-        return res;
-    }
-
-    int *mmrs = (int *)malloc((size_t)m * sizeof(int));
-    if (mmrs == NULL) {
-        return res;
-    }
-
-    long long total_mmr = 0;
     for (int i = 0; i < m; i++) {
         mmrs[i] = cat->data[i].mmr_rating;
-        total_mmr += mmrs[i];
+        total += mmrs[i];
     }
 
-    /* DIVIDE: split lobby into Left Half and Right Half */
-    int mid = m / 2;
-    int left_n = mid;
-    int right_n = m - mid;
-
-    int left_cap  = 1 << left_n;   /* 2^(left_n) */
-    int right_cap = 1 << right_n;  /* 2^(right_n) */
-
-    long long *left_sums  = (long long *)malloc((size_t)left_cap * sizeof(long long));
-    long long *right_sums = (long long *)malloc((size_t)right_cap * sizeof(long long));
-    if (left_sums == NULL || right_sums == NULL) {
-        free(mmrs);
-        free(left_sums);
-        free(right_sums);
+    long long *left  = malloc((size_t)(mid + 1) * width * sizeof *left);
+    long long *right = malloc((size_t)(m - mid + 1) * width * sizeof *right);
+    if (left == NULL || right == NULL) {
+        free(left);
+        free(right);
         return res;
     }
 
     clock_t start = clock();
 
-    /* CONQUER: recursively compute all possible Team A totals per half */
-    int left_count = 0;
-    int right_count = 0;
-    generate_sums(mmrs, 0, mid, 0, left_sums, &left_count);
-    generate_sums(mmrs, mid, m, 0, right_sums, &right_count);
+    /* CONQUER */
+    generate_sums(mmrs, 0, mid, 0, 0, left, width, left_count);
+    generate_sums(mmrs, mid, m, 0, 0, right, width, right_count);
+    for (int c = 0; c <= m - mid; c++) {
+        qsort(right + (size_t)c * width, (size_t)right_count[c], sizeof *right, cmp_ll_asc);
+    }
 
-    /* COMBINE: sort right sums, then binary search best match for each left sum */
-    qsort(right_sums, (size_t)right_count, sizeof(long long), cmp_ll_asc);
-
-    long long target = total_mmr / 2;
-    long long best_team_a = 0;
-    long long best_gap = total_mmr + 1;
-
-    for (int i = 0; i < left_count; i++) {
-        long long needed = target - left_sums[i];
-        int pos = lower_bound_ll(right_sums, right_count, needed);
-
-        /* Check the candidate at pos (first >= needed) */
-        if (pos < right_count) {
-            long long team_a = left_sums[i] + right_sums[pos];
-            long long gap = abs_ll(total_mmr - 2 * team_a);
-            if (gap < best_gap) {
-                best_gap = gap;
-                best_team_a = team_a;
+    /* COMBINE: c players from the left need team - c from the right */
+    long long best_a = 0, best_gap = total + 1;
+    for (int c = 0; c <= mid && c <= team; c++) {
+        int need = team - c;
+        if (need > m - mid) continue;
+        const long long *row = right + (size_t)need * width;
+        for (int i = 0; i < left_count[c]; i++) {
+            long long x = left[(size_t)c * width + i];
+            int pos = lower_bound_ll(row, right_count[need], total / 2 - x);
+            for (int p = pos - 1; p <= pos; p++) {
+                if (p < 0 || p >= right_count[need]) continue;
+                long long a = x + row[p];
+                long long gap = abs_ll(total - 2 * a);
+                if (gap < best_gap) {
+                    best_gap = gap;
+                    best_a = a;
+                }
             }
-        }
-
-        /* Also check the candidate right before pos (largest < needed) */
-        if (pos > 0) {
-            long long team_a = left_sums[i] + right_sums[pos - 1];
-            long long gap = abs_ll(total_mmr - 2 * team_a);
-            if (gap < best_gap) {
-                best_gap = gap;
-                best_team_a = team_a;
-            }
-        }
-
-        if (best_gap == 0) {
-            break; /* Cannot beat a perfect 0-MMR gap */
         }
     }
 
     clock_t end = clock();
+    free(left);
+    free(right);
 
-    free(mmrs);
-    free(left_sums);
-    free(right_sums);
-
-    res.team_a_mmr = best_team_a;
-    res.team_b_mmr = total_mmr - best_team_a;
+    res.team_a_mmr = best_a;
+    res.team_b_mmr = total - best_a;
     res.mmr_gap = best_gap;
     res.time_ms = ((double)(end - start) * 1000.0) / CLOCKS_PER_SEC;
     return res;
